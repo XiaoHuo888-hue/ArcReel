@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -14,8 +13,9 @@ from typing import Protocol
 import httpx
 from sqlalchemy.exc import InterfaceError, OperationalError
 
+from lib.clock import SYSTEM_CLOCK, Clock
 from lib.data_uri import file_to_data_uri
-from lib.retry import BASE_RETRYABLE_ERRORS, _should_retry, with_retry_async
+from lib.retry import BASE_RETRYABLE_ERRORS, _should_retry, retry_async, with_retry_async
 
 # `_should_retry` 默认会做字符串模式兜底（"timeout"/"503" 等），
 # 而 persist 重试要严格"DB 瞬态错误"语义——业务异常（如
@@ -463,6 +463,7 @@ async def poll_with_retry[T](
     retry_if: Callable[[Exception], bool] | None = None,
     label: str = "",
     on_progress: Callable[[T, float], None] | None = None,
+    clock: Clock = SYSTEM_CLOCK,
 ) -> T:
     """通用异步轮询辅助函数，带瞬态错误重试和超时控制。
 
@@ -477,8 +478,9 @@ async def poll_with_retry[T](
             哪些异常应当重试（如按 HTTP status_code 区分确定性 4xx 与瞬态 5xx）。
         label: 日志前缀（如 "Ark"、"Gemini"）。
         on_progress: 可选的进度回调，每次非终态轮询后调用。
+        clock: 读表与睡眠所用的时钟，默认系统时钟；测试注入假时钟让轮询在虚拟时间里跑完。
     """
-    start = time.monotonic()
+    start = clock.monotonic()
     prefix = f"{label} " if label else ""
     predicate = retry_if if retry_if is not None else (lambda e: _should_retry(e, retryable_errors))
 
@@ -497,16 +499,20 @@ async def poll_with_retry[T](
             if is_done(result):
                 return result
             if on_progress is not None:
-                on_progress(result, time.monotonic() - start)
+                on_progress(result, clock.monotonic() - start)
 
-        if time.monotonic() - start >= max_wait:
+        if clock.monotonic() - start >= max_wait:
             raise TimeoutError(f"{prefix}任务超时（{max_wait:.0f}秒）")
-        await asyncio.sleep(poll_interval)
+        await clock.sleep(poll_interval)
 
 
-@with_retry_async()
-async def download_video(url: str, output_path: Path, *, timeout: int = 120) -> None:
+async def download_video(url: str, output_path: Path, *, timeout: int = 120, clock: Clock = SYSTEM_CLOCK) -> None:
     """从 URL 流式下载视频到本地文件（含瞬态错误重试）。"""
+    # 【形状 a】模块级函数：时钟作为普通关键字参数进来，显式交给 retry_async
+    await retry_async(lambda: _download_video_once(url, output_path, timeout=timeout), clock=clock)
+
+
+async def _download_video_once(url: str, output_path: Path, *, timeout: int) -> None:
     await asyncio.to_thread(output_path.parent.mkdir, parents=True, exist_ok=True)
     async with httpx.AsyncClient() as http_client:
         async with http_client.stream("GET", url, timeout=timeout) as resp:

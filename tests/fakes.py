@@ -428,17 +428,44 @@ def instructor_api_call_exhausted(cause: Exception) -> InstructorRetryException:
     return exc
 
 
+class FakeClock:
+    """注入式假时钟：``sleep`` 不真等，只把表拨快；``monotonic`` 读当前虚拟时间。
+
+    传给任何接收 ``clock: Clock`` 的生产入口（backend 构造参数 / ``poll_with_retry`` /
+    ``retry_async``），等待逻辑就在虚拟时间里跑完：轮询按真实 ``poll_interval`` 推进、超时按真实
+    ``max_wait`` 命中、退避按真实 backoff 累加，测试可以对 ``sleeps`` 断言调度形状。
+
+    终态判定失灵（把已就绪的任务当成"仍在跑"）时，虚拟时间会在 ``max_wait / poll_interval``
+    次轮询内撞上 ``TimeoutError``；若连 max_wait 也失灵，``max_sleeps`` 兜底把死循环变成失败
+    而不是挂起。每次 ``sleep`` 仍 ``await asyncio.sleep(0)`` 让出事件循环，保留并发交错语义。
+    """
+
+    def __init__(self, *, start: float = 0.0, max_sleeps: int = 10_000) -> None:
+        self.now = start
+        self.sleeps: list[float] = []
+        self._max_sleeps = max_sleeps
+
+    def monotonic(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+        if len(self.sleeps) > self._max_sleeps:
+            raise RuntimeError(f"FakeClock: sleep 超过 {self._max_sleeps} 次，等待逻辑疑似死循环")
+        await asyncio.sleep(0)
+
+
 @contextmanager
 def bounded_poll_clock(step: float = 30.0):
-    """把 ``poll_with_retry`` 的时钟换成假表：sleep 不真等，每读一次表推进 step 秒。
+    """【过渡期 shim，待 poll_with_retry 的全部 backend 调用方接入 ``clock`` 注入后删除】
 
-    终态判定失灵时（把已就绪的任务当成"仍在跑"），真实时钟下 sleep 被 mock 掉的轮询会以近乎
-    为零的真实耗时空转到天荒地老——测试表现为挂起而不是失败。假表让这类回归在几十次轮询内
-    撞上 ``max_wait`` 抛 ``TimeoutError``，红得快且可读。
+    尚未接收 ``clock`` 参数的 backend（openai / newapi 等）仍靠 patch ``base`` 模块属性把
+    ``poll_with_retry`` 的表换成假表。已接入注入的 backend 一律改用 ``FakeClock``。
     """
     clock = itertools.count(0.0, step)
     with (
-        patch("lib.video_backends.base.asyncio.sleep", new_callable=AsyncMock),
-        patch("lib.video_backends.base.time.monotonic", side_effect=lambda: next(clock)),
+        patch("lib.clock.asyncio.sleep", new_callable=AsyncMock),
+        patch("lib.clock.time.monotonic", side_effect=lambda: next(clock)),
     ):
         yield

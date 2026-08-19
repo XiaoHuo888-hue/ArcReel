@@ -23,11 +23,13 @@ from pathlib import Path
 
 import httpx
 
+from lib.clock import SYSTEM_CLOCK, Clock
 from lib.retry import (
     DEFAULT_BACKOFF_SECONDS,
     DEFAULT_MAX_ATTEMPTS,
     DOWNLOAD_BACKOFF_SECONDS,
     DOWNLOAD_MAX_ATTEMPTS,
+    retry_async,
     with_retry_async,
 )
 from lib.video_backends.base import (
@@ -208,7 +210,16 @@ def _extract_failure(state: dict) -> str | None:
 class V2VideoGenerationsBackend(ProviderJobIdPersistenceMixin):
     """流派 C ``/v2/video/generations`` 通用视频后端。"""
 
-    def __init__(self, *, api_key: str, base_url: str, model: str, http_timeout: float = 60.0) -> None:
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        base_url: str,
+        model: str,
+        http_timeout: float = 60.0,
+        poll_interval: float = _POLL_INTERVAL_SECONDS,
+        clock: Clock = SYSTEM_CLOCK,
+    ) -> None:
         if not api_key:
             raise ValueError("V2VideoGenerationsBackend 需要 api_key")
         if not base_url:
@@ -217,6 +228,8 @@ class V2VideoGenerationsBackend(ProviderJobIdPersistenceMixin):
         self._root = _normalize_root(base_url)
         self._model = model
         self._http_timeout = http_timeout
+        self._poll_interval = poll_interval
+        self._clock = clock
 
     @property
     def name(self) -> str:
@@ -257,12 +270,17 @@ class V2VideoGenerationsBackend(ProviderJobIdPersistenceMixin):
         async with httpx.AsyncClient(timeout=self._http_timeout) as client:
             return await self._poll_and_build(client, job_id, request, is_resume=True)
 
-    @with_retry_async(
-        max_attempts=DEFAULT_MAX_ATTEMPTS,
-        backoff_seconds=DEFAULT_BACKOFF_SECONDS,
-        retry_if=should_retry_submit,
-    )
     async def _create_task(self, client: httpx.AsyncClient, body: dict) -> str:
+        # 【形状 a】显式调用 retry_async，时钟由实例透传
+        return await retry_async(
+            lambda: self._create_task_once(client, body),
+            max_attempts=DEFAULT_MAX_ATTEMPTS,
+            backoff_seconds=DEFAULT_BACKOFF_SECONDS,
+            retry_if=should_retry_submit,
+            clock=self._clock,
+        )
+
+    async def _create_task_once(self, client: httpx.AsyncClient, body: dict) -> str:
         resp = await submit_post(
             lambda: client.post(f"{self._root}{_SUBMIT_PATH}", json=body, headers=self._headers()),
             provider=PROVIDER_V2_VIDEO,
@@ -306,16 +324,24 @@ class V2VideoGenerationsBackend(ProviderJobIdPersistenceMixin):
             poll_fn=_gated_poll,
             is_done=lambda s: normalize_status(first_str_by_paths(s, _STATUS_PATHS)) is ProviderJobStatus.SUCCEEDED,
             is_failed=_extract_failure,
-            poll_interval=_POLL_INTERVAL_SECONDS,
+            poll_interval=self._poll_interval,
             max_wait=self._max_wait(request.duration_seconds),
             retry_if=should_retry_poll,
             label="V2",
+            clock=self._clock,
         )
 
         video_url = first_str_by_paths(final, _VIDEO_URL_PATHS)
         if not video_url:
             raise RuntimeError(f"V2 任务完成但未能从已知路径提取视频 URL: {final}")
-        await self._download_with_retry(video_url, request.output_path)
+        # 【形状 b】装饰器保留，时钟作为调用时关键字参数由包装层截获。代价：PEP 612 不允许在
+        # ``*args: P.args`` 之后声明关键字参数，包装层的 ``clock`` 在类型系统里不可表达，
+        # 每个调用点都得压掉 reportCallIssue。
+        await self._download_with_retry(
+            video_url,
+            request.output_path,
+            clock=self._clock,  # pyright: ignore[reportCallIssue]
+        )
 
         return VideoGenerationResult(
             video_path=request.output_path,
@@ -333,9 +359,9 @@ class V2VideoGenerationsBackend(ProviderJobIdPersistenceMixin):
         backoff_seconds=DOWNLOAD_BACKOFF_SECONDS,
         retry_if=should_retry_poll,
     )
-    async def _download_with_retry(video_url: str, output_path: Path) -> None:
+    async def _download_with_retry(video_url: str, output_path: Path, *, clock: Clock = SYSTEM_CLOCK) -> None:
         """对齐其它后端的下载重试策略（5 次、5/10/20/40 秒），与生成阶段独立。"""
-        await download_video(video_url, output_path)
+        await download_video(video_url, output_path, clock=clock)
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"}

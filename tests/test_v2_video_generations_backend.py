@@ -5,11 +5,13 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import patch
 
 import httpx
 import pytest
+import respx
 
 from lib.video_backends.base import (
     AmbiguousSubmitError,
@@ -30,43 +32,9 @@ from lib.video_backends.v2_video_generations import (
 from lib.video_backends.v2_video_generations import (
     V2VideoGenerationsBackend as _V2Backend,
 )
+from tests.fakes import FakeClock
 
 pytestmark = pytest.mark.unit
-
-
-def _make_response(status_code: int, json_body: dict) -> MagicMock:
-    resp = MagicMock()
-    resp.status_code = status_code
-    resp.json.return_value = json_body
-    # 真字符串而非 MagicMock：submit_post 在 >=400 时记 resp.text[:500]，让该日志切片走真实 str 路径。
-    resp.text = str(json_body)
-    resp.raise_for_status = MagicMock()
-    return resp
-
-
-def _make_http_error(status_code: int, message: str) -> httpx.HTTPStatusError:
-    request = httpx.Request("GET", "https://x/v2/video/generations")
-    response = httpx.Response(status_code, request=request, text=message)
-    return httpx.HTTPStatusError(f"error '{status_code}'", request=request, response=response)
-
-
-def _fake_download_factory(payload: bytes = b"mp4-bytes"):
-    async def _fake(url: str, output_path: Path, *, timeout: int = 120) -> None:
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_bytes(payload)
-
-    return _fake
-
-
-def _mock_client(*, post=None, get=None) -> AsyncMock:
-    client = AsyncMock()
-    if post is not None:
-        client.post = AsyncMock(return_value=post) if not isinstance(post, list) else AsyncMock(side_effect=post)
-    if get is not None:
-        client.get = AsyncMock(return_value=get) if not isinstance(get, list) else AsyncMock(side_effect=get)
-    client.__aenter__ = AsyncMock(return_value=client)
-    client.__aexit__ = AsyncMock(return_value=None)
-    return client
 
 
 def _req(tmp_path: Path, **kwargs) -> VideoGenerationRequest:
@@ -302,11 +270,29 @@ class TestBuildRequestBodyBranches:
 
 
 class TestV2BackendHttp:
-    """V2 backend HTTP 流程（submit → poll → 提取 → 下载 / resume），全程 mock httpx，不跑真实网络。"""
+    """V2 backend HTTP 流程（submit → poll → 提取 → 下载 / resume）。
 
-    @staticmethod
-    def _backend() -> _V2Backend:
-        return _V2Backend(api_key="sk-test", base_url="https://api.aimlapi.com", model="seedance-1.0")
+    出站请求由 respx 在 transport 层拦截：后端跑的是真实 ``httpx.AsyncClient``，断言的是真实
+    序列化后的请求（URL / JSON 体 / header / query）。等待逻辑注入 ``FakeClock``，轮询与退避在
+    虚拟时间里按生产参数推进，不 patch 任何模块属性。
+    """
+
+    BASE = "https://api.aimlapi.com"
+    ENDPOINT = f"{BASE}/v2/video/generations"
+    CDN = "https://cdn/v.mp4"
+
+    def _backend(self, clock: FakeClock | None = None) -> _V2Backend:
+        return _V2Backend(
+            api_key="sk-test",
+            base_url=self.BASE,
+            model="seedance-1.0",
+            clock=clock if clock is not None else FakeClock(),
+        )
+
+    def _req(self, tmp_path: Path, **kwargs) -> VideoGenerationRequest:
+        base: dict = {"prompt": "p", "output_path": tmp_path / "o.mp4", "duration_seconds": 5}
+        base.update(kwargs)
+        return VideoGenerationRequest(**base)
 
     def test_name_model_and_video_capabilities(self):
         b = self._backend()
@@ -324,237 +310,194 @@ class TestV2BackendHttp:
         with pytest.raises(ValueError, match="base_url"):
             _V2Backend(api_key="k", base_url="", model="m")
 
-    @pytest.mark.asyncio
+    @respx.mock
     async def test_generate_happy_path(self, tmp_path: Path):
-        client = _mock_client(
-            post=_make_response(200, {"id": "gen-1", "status": "queued"}),
-            get=[
-                _make_response(200, {"id": "gen-1", "status": "generating"}),
-                _make_response(200, {"id": "gen-1", "status": "completed", "video": {"url": "https://cdn/v.mp4"}}),
-            ],
+        submit = respx.post(self.ENDPOINT).respond(200, json={"id": "gen-1", "status": "queued"})
+        poll = respx.get(self.ENDPOINT, params={"generation_id": "gen-1"}).mock(
+            side_effect=[
+                httpx.Response(200, json={"id": "gen-1", "status": "generating"}),
+                httpx.Response(200, json={"id": "gen-1", "status": "completed", "video": {"url": self.CDN}}),
+            ]
         )
-        fake_dl = AsyncMock(side_effect=_fake_download_factory(b"mp4"))
-        with (
-            patch("httpx.AsyncClient", return_value=client),
-            patch("lib.video_backends.v2_video_generations._POLL_INTERVAL_SECONDS", 0.0),
-            patch("lib.video_backends.v2_video_generations.download_video", fake_dl),
-        ):
-            req = VideoGenerationRequest(prompt="a cat", output_path=tmp_path / "o.mp4", duration_seconds=5)
-            result = await self._backend().generate(req)
+        download = respx.get(self.CDN).respond(200, content=b"mp4")
+        clock = FakeClock()
+
+        result = await self._backend(clock).generate(self._req(tmp_path, prompt="a cat"))
+
         assert result.video_path.read_bytes() == b"mp4"
         assert result.provider == PROVIDER_V2_VIDEO
         assert result.model == "seedance-1.0"
         assert result.task_id == "gen-1"
-        assert result.video_uri == "https://cdn/v.mp4"
-        post_call = client.post.call_args
-        assert post_call.args[0] == "https://api.aimlapi.com/v2/video/generations"
-        assert post_call.kwargs["json"]["model"] == "seedance-1.0"
-        assert post_call.kwargs["headers"]["Authorization"] == "Bearer sk-test"
-        assert client.get.call_args.kwargs["params"] == {"generation_id": "gen-1"}
-        fake_dl.assert_awaited_once()
+        assert result.video_uri == self.CDN
+        sent = submit.calls.last.request
+        assert json.loads(sent.content)["model"] == "seedance-1.0"
+        assert json.loads(sent.content)["prompt"] == "a cat"
+        assert sent.headers["Authorization"] == "Bearer sk-test"
+        assert poll.call_count == 2
+        assert download.call_count == 1
+        # 两次轮询之间按生产间隔等了一次
+        assert clock.sleeps == [5.0]
 
-    @pytest.mark.asyncio
+    @respx.mock
     async def test_generate_persists_job_id_when_task_id_set(self, tmp_path: Path):
-        client = _mock_client(
-            post=_make_response(200, {"id": "gen-9"}),
-            get=_make_response(200, {"status": "completed", "video": {"url": "https://cdn/v.mp4"}}),
-        )
-        persist = AsyncMock()
-        with (
-            patch("httpx.AsyncClient", return_value=client),
-            patch("lib.video_backends.v2_video_generations._POLL_INTERVAL_SECONDS", 0.0),
-            patch(
-                "lib.video_backends.v2_video_generations.download_video",
-                AsyncMock(side_effect=_fake_download_factory()),
-            ),
-            patch("lib.video_backends.base.persist_provider_job_id", persist),
-        ):
-            req = VideoGenerationRequest(
-                prompt="p", output_path=tmp_path / "o.mp4", duration_seconds=5, task_id="task-77"
-            )
-            await self._backend().generate(req)
-        persist.assert_awaited_once()
-        call = persist.await_args
-        assert call is not None
-        assert call.args[0] == "task-77"
-        assert call.args[1] == "gen-9"
+        respx.post(self.ENDPOINT).respond(200, json={"id": "gen-9"})
+        respx.get(self.ENDPOINT).respond(200, json={"status": "completed", "video": {"url": self.CDN}})
+        respx.get(self.CDN).respond(200, content=b"x")
+        persisted: list[tuple[str, str]] = []
 
-    @pytest.mark.asyncio
+        async def _persist(task_id: str, job_id: str, **_: object) -> None:
+            persisted.append((task_id, job_id))
+
+        with patch("lib.video_backends.base.persist_provider_job_id", _persist):
+            await self._backend().generate(self._req(tmp_path, task_id="task-77"))
+        assert persisted == [("task-77", "gen-9")]
+
+    @respx.mock
     async def test_generate_missing_task_id_raises(self, tmp_path: Path):
-        client = _mock_client(post=_make_response(200, {"status": "queued"}))
-        with (
-            patch("httpx.AsyncClient", return_value=client),
-            patch("lib.video_backends.v2_video_generations.download_video", AsyncMock()),
-        ):
-            req = VideoGenerationRequest(prompt="p", output_path=tmp_path / "o.mp4", duration_seconds=5)
-            with pytest.raises(RuntimeError, match="task_id"):
-                await self._backend().generate(req)
+        respx.post(self.ENDPOINT).respond(200, json={"status": "queued"})
+        with pytest.raises(RuntimeError, match="task_id"):
+            await self._backend().generate(self._req(tmp_path))
 
-    @pytest.mark.asyncio
+    @respx.mock
     async def test_generate_missing_video_url_raises(self, tmp_path: Path):
-        client = _mock_client(
-            post=_make_response(200, {"id": "g"}),
-            get=_make_response(200, {"status": "completed"}),
-        )
-        with (
-            patch("httpx.AsyncClient", return_value=client),
-            patch("lib.video_backends.v2_video_generations._POLL_INTERVAL_SECONDS", 0.0),
-            patch("lib.video_backends.v2_video_generations.download_video", AsyncMock()),
-        ):
-            req = VideoGenerationRequest(prompt="p", output_path=tmp_path / "o.mp4", duration_seconds=5)
-            with pytest.raises(RuntimeError, match="视频 URL"):
-                await self._backend().generate(req)
+        respx.post(self.ENDPOINT).respond(200, json={"id": "g"})
+        respx.get(self.ENDPOINT).respond(200, json={"status": "completed"})
+        with pytest.raises(RuntimeError, match="视频 URL"):
+            await self._backend().generate(self._req(tmp_path))
 
-    @pytest.mark.asyncio
+    @respx.mock
     async def test_generate_failed_status_raises(self, tmp_path: Path):
-        client = _mock_client(
-            post=_make_response(200, {"id": "g"}),
-            get=_make_response(200, {"status": "error", "error": {"message": "boom"}}),
-        )
-        with (
-            patch("httpx.AsyncClient", return_value=client),
-            patch("lib.video_backends.v2_video_generations._POLL_INTERVAL_SECONDS", 0.0),
-            patch("lib.video_backends.v2_video_generations.download_video", AsyncMock()),
-        ):
-            req = VideoGenerationRequest(prompt="p", output_path=tmp_path / "o.mp4", duration_seconds=5)
-            with pytest.raises(RuntimeError, match="boom"):
-                await self._backend().generate(req)
+        respx.post(self.ENDPOINT).respond(200, json={"id": "g"})
+        respx.get(self.ENDPOINT).respond(200, json={"status": "error", "error": {"message": "boom"}})
+        with pytest.raises(RuntimeError, match="boom"):
+            await self._backend().generate(self._req(tmp_path))
 
-    @pytest.mark.asyncio
+    @respx.mock
+    async def test_poll_times_out_after_max_wait(self, tmp_path: Path):
+        """终态一直不来：虚拟时间按 poll_interval 推进，恰在 max_wait（5s×30=150 → 下限 600s）处超时。"""
+        respx.post(self.ENDPOINT).respond(200, json={"id": "g"})
+        respx.get(self.ENDPOINT).respond(200, json={"status": "generating"})
+        clock = FakeClock()
+        with pytest.raises(TimeoutError, match="600"):
+            await self._backend(clock).generate(self._req(tmp_path))
+        assert clock.now == 600.0
+        assert len(clock.sleeps) == 120
+
+    @respx.mock
     async def test_resume_video_poll_and_download(self, tmp_path: Path):
-        client = _mock_client(get=_make_response(200, {"status": "completed", "video": {"url": "https://cdn/r.mp4"}}))
-        fake_dl = AsyncMock(side_effect=_fake_download_factory(b"r"))
-        with (
-            patch("httpx.AsyncClient", return_value=client),
-            patch("lib.video_backends.v2_video_generations._POLL_INTERVAL_SECONDS", 0.0),
-            patch("lib.video_backends.v2_video_generations.download_video", fake_dl),
-        ):
-            req = VideoGenerationRequest(prompt="p", output_path=tmp_path / "o.mp4", duration_seconds=5)
-            result = await self._backend().resume_video("gen-resume", req)
+        submit = respx.post(self.ENDPOINT)
+        respx.get(self.ENDPOINT).respond(200, json={"status": "completed", "video": {"url": "https://cdn/r.mp4"}})
+        respx.get("https://cdn/r.mp4").respond(200, content=b"r")
+        result = await self._backend().resume_video("gen-resume", self._req(tmp_path))
         assert result.task_id == "gen-resume"
         assert result.video_path.read_bytes() == b"r"
         # resume 只 poll，不再 submit
-        client.post.assert_not_called()
+        assert submit.call_count == 0
 
-    @pytest.mark.asyncio
+    @respx.mock
     async def test_resume_404_raises_resume_expired(self, tmp_path: Path):
-        resp404 = _make_response(404, {})
-        resp404.raise_for_status = MagicMock(side_effect=_make_http_error(404, "not found"))
-        client = _mock_client(get=resp404)
-        with (
-            patch("httpx.AsyncClient", return_value=client),
-            patch("lib.video_backends.v2_video_generations._POLL_INTERVAL_SECONDS", 0.0),
-        ):
-            req = VideoGenerationRequest(prompt="p", output_path=tmp_path / "o.mp4", duration_seconds=5)
-            with pytest.raises(ResumeExpiredError):
-                await self._backend().resume_video("gen-expired", req)
+        respx.get(self.ENDPOINT).respond(404, json={})
+        with pytest.raises(ResumeExpiredError):
+            await self._backend().resume_video("gen-expired", self._req(tmp_path))
 
-    @pytest.mark.asyncio
+    @respx.mock
     async def test_create_non_retryable_4xx_fails_fast(self, tmp_path: Path):
         """创建任务遇确定性 4xx（400）应一次失败，不重试。"""
-        resp400 = _make_response(400, {"error": "bad request"})
-        resp400.raise_for_status = MagicMock(side_effect=_make_http_error(400, "bad request"))
-        client = _mock_client(post=resp400)
-        with (
-            patch("httpx.AsyncClient", return_value=client),
-            patch("lib.retry._compute_wait", lambda attempt, backoff: 0.0),
-        ):
-            req = VideoGenerationRequest(prompt="p", output_path=tmp_path / "o.mp4", duration_seconds=5)
-            with pytest.raises(httpx.HTTPStatusError):
-                await self._backend().generate(req)
-        assert client.post.call_count == 1, "确定性 4xx 不该被 retry"
+        submit = respx.post(self.ENDPOINT).respond(400, json={"error": "bad request"})
+        clock = FakeClock()
+        with pytest.raises(httpx.HTTPStatusError):
+            await self._backend(clock).generate(self._req(tmp_path))
+        assert submit.call_count == 1, "确定性 4xx 不该被 retry"
+        assert clock.sleeps == []
 
-    @pytest.mark.asyncio
+    @respx.mock
     async def test_poll_non_retryable_4xx_fails_fast(self, tmp_path: Path):
         """轮询遇确定性 4xx（401，如 token 轮换失效）应一次失败，不重试到 max_wait 超时。"""
-        resp401 = _make_response(401, {"error": "unauthorized"})
-        resp401.raise_for_status = MagicMock(side_effect=_make_http_error(401, "unauthorized"))
-        client = _mock_client(post=_make_response(200, {"id": "gen-401", "status": "queued"}), get=resp401)
-        with (
-            patch("httpx.AsyncClient", return_value=client),
-            patch("lib.video_backends.v2_video_generations._POLL_INTERVAL_SECONDS", 0.0),
-        ):
-            req = VideoGenerationRequest(prompt="p", output_path=tmp_path / "o.mp4", duration_seconds=5)
-            with pytest.raises(httpx.HTTPStatusError):
-                await self._backend().generate(req)
-        assert client.get.call_count == 1, "轮询确定性 4xx 应一击失败，不重试到超时"
+        respx.post(self.ENDPOINT).respond(200, json={"id": "gen-401", "status": "queued"})
+        poll = respx.get(self.ENDPOINT).respond(401, json={"error": "unauthorized"})
+        with pytest.raises(httpx.HTTPStatusError):
+            await self._backend().generate(self._req(tmp_path))
+        assert poll.call_count == 1, "轮询确定性 4xx 应一击失败，不重试到超时"
 
-    @pytest.mark.asyncio
+    @respx.mock
     async def test_create_read_timeout_fails_fast_with_manual_retry_hint(self, tmp_path: Path):
         """create 阶段 ReadTimeout（请求可能已送达）→ 不重试、单次失败、错误信息含手动重试提示。"""
-        # list 形式 → side_effect，AsyncMock 会抛出该异常（单值形式会被当 return_value 返回）。
-        client = _mock_client(post=[httpx.ReadTimeout("read timed out")])
-        with (
-            patch("httpx.AsyncClient", return_value=client),
-            patch("lib.retry._compute_wait", lambda attempt, backoff: 0.0),
-        ):
-            req = VideoGenerationRequest(prompt="p", output_path=tmp_path / "o.mp4", duration_seconds=5)
-            with pytest.raises(AmbiguousSubmitError, match="手动重试"):
-                await self._backend().generate(req)
-        assert client.post.call_count == 1, "歧义态不该被 retry"
-        client.get.assert_not_called()
+        submit = respx.post(self.ENDPOINT).mock(side_effect=httpx.ReadTimeout("read timed out"))
+        poll = respx.get(self.ENDPOINT)
+        with pytest.raises(AmbiguousSubmitError, match="手动重试"):
+            await self._backend().generate(self._req(tmp_path))
+        assert submit.call_count == 1, "歧义态不该被 retry"
+        assert poll.call_count == 0
 
-    @pytest.mark.asyncio
+    @respx.mock
     async def test_create_connect_error_retries(self, tmp_path: Path):
-        """create 阶段 ConnectError（请求确定未送达）→ 重试，第三次成功。"""
-        client = _mock_client(
-            post=[
+        """create 阶段 ConnectError（请求确定未送达）→ 重试，第三次成功；退避按生产 backoff 推进。"""
+        submit = respx.post(self.ENDPOINT).mock(
+            side_effect=[
                 httpx.ConnectError("refused"),
                 httpx.ConnectError("refused"),
-                _make_response(200, {"id": "gen-ok", "status": "queued"}),
-            ],
-            get=_make_response(200, {"status": "completed", "video": {"url": "https://cdn/v.mp4"}}),
+                httpx.Response(200, json={"id": "gen-ok", "status": "queued"}),
+            ]
         )
-        fake_dl = AsyncMock(side_effect=_fake_download_factory(b"mp4"))
-        with (
-            patch("httpx.AsyncClient", return_value=client),
-            patch("lib.video_backends.v2_video_generations._POLL_INTERVAL_SECONDS", 0.0),
-            patch("lib.video_backends.v2_video_generations.download_video", fake_dl),
-            patch("lib.retry._compute_wait", lambda attempt, backoff: 0.0),
-        ):
-            req = VideoGenerationRequest(prompt="p", output_path=tmp_path / "o.mp4", duration_seconds=5)
-            result = await self._backend().generate(req)
+        respx.get(self.ENDPOINT).respond(200, json={"status": "completed", "video": {"url": self.CDN}})
+        respx.get(self.CDN).respond(200, content=b"mp4")
+        clock = FakeClock()
+        result = await self._backend(clock).generate(self._req(tmp_path))
         assert result.task_id == "gen-ok"
-        assert client.post.call_count == 3, "ConnectError 请求确定未送达，应重试"
+        assert submit.call_count == 3, "ConnectError 请求确定未送达，应重试"
+        # 两次退避：2s / 4s 基准各加 [0, 2] 抖动
+        assert len(clock.sleeps) == 2
+        assert 2.0 <= clock.sleeps[0] <= 4.0
+        assert 4.0 <= clock.sleeps[1] <= 6.0
 
-    @pytest.mark.asyncio
+    @respx.mock
     async def test_create_retries_on_5xx(self, tmp_path: Path):
         """create 阶段收到 503 响应（服务端明示创建失败）→ 维持重试（现状保持）。"""
-        resp503 = _make_response(503, {"error": "upstream busy"})
-        resp503.raise_for_status = MagicMock(side_effect=_make_http_error(503, "upstream busy"))
-        client = _mock_client(
-            post=[resp503, resp503, _make_response(200, {"id": "gen-503", "status": "queued"})],
-            get=_make_response(200, {"status": "completed", "video": {"url": "https://cdn/v.mp4"}}),
+        submit = respx.post(self.ENDPOINT).mock(
+            side_effect=[
+                httpx.Response(503, json={"error": "upstream busy"}),
+                httpx.Response(503, json={"error": "upstream busy"}),
+                httpx.Response(200, json={"id": "gen-503", "status": "queued"}),
+            ]
         )
-        fake_dl = AsyncMock(side_effect=_fake_download_factory(b"mp4"))
-        with (
-            patch("httpx.AsyncClient", return_value=client),
-            patch("lib.video_backends.v2_video_generations._POLL_INTERVAL_SECONDS", 0.0),
-            patch("lib.video_backends.v2_video_generations.download_video", fake_dl),
-            patch("lib.retry._compute_wait", lambda attempt, backoff: 0.0),
-        ):
-            req = VideoGenerationRequest(prompt="p", output_path=tmp_path / "o.mp4", duration_seconds=5)
-            result = await self._backend().generate(req)
+        respx.get(self.ENDPOINT).respond(200, json={"status": "completed", "video": {"url": self.CDN}})
+        respx.get(self.CDN).respond(200, content=b"mp4")
+        result = await self._backend().generate(self._req(tmp_path))
         assert result.task_id == "gen-503"
-        assert client.post.call_count == 3, "5xx 应维持重试"
+        assert submit.call_count == 3, "5xx 应维持重试"
 
-    @pytest.mark.asyncio
+    @respx.mock
     async def test_poll_read_timeout_retries(self, tmp_path: Path):
         """poll 阶段 ReadTimeout（幂等 GET）→ 重试，不回归。"""
-        client = _mock_client(
-            post=_make_response(200, {"id": "gen-p", "status": "queued"}),
-            get=[
+        respx.post(self.ENDPOINT).respond(200, json={"id": "gen-p", "status": "queued"})
+        poll = respx.get(self.ENDPOINT).mock(
+            side_effect=[
                 httpx.ReadTimeout("read timed out"),
-                _make_response(200, {"status": "completed", "video": {"url": "https://cdn/v.mp4"}}),
-            ],
+                httpx.Response(200, json={"status": "completed", "video": {"url": self.CDN}}),
+            ]
         )
-        fake_dl = AsyncMock(side_effect=_fake_download_factory(b"mp4"))
-        with (
-            patch("httpx.AsyncClient", return_value=client),
-            patch("lib.video_backends.v2_video_generations._POLL_INTERVAL_SECONDS", 0.0),
-            patch("lib.video_backends.v2_video_generations.download_video", fake_dl),
-        ):
-            req = VideoGenerationRequest(prompt="p", output_path=tmp_path / "o.mp4", duration_seconds=5)
-            result = await self._backend().generate(req)
+        respx.get(self.CDN).respond(200, content=b"mp4")
+        result = await self._backend().generate(self._req(tmp_path))
         assert result.task_id == "gen-p"
-        assert client.get.call_count == 2, "poll 网络超时应重试"
+        assert poll.call_count == 2, "poll 网络超时应重试"
+
+    @respx.mock
+    async def test_download_retries_on_5xx(self, tmp_path: Path):
+        """下载阶段 5xx → 重试直至成功；退避进入注入的时钟而非真实睡眠。
+
+        实际命中的是 ``download_video`` 自带的通用重试（3 次、2/4/8 秒）——它嵌在 backend 的
+        ``_download_with_retry``（5 次、5/10/20/40 秒）里面，两层重试叠加；旧测试 patch 掉
+        ``download_video`` 看不到这一层。
+        """
+        respx.post(self.ENDPOINT).respond(200, json={"id": "g"})
+        respx.get(self.ENDPOINT).respond(200, json={"status": "completed", "video": {"url": self.CDN}})
+        download = respx.get(self.CDN).mock(
+            side_effect=[httpx.Response(503), httpx.Response(503), httpx.Response(200, content=b"ok")]
+        )
+        clock = FakeClock()
+        result = await self._backend(clock).generate(self._req(tmp_path))
+        assert result.video_path.read_bytes() == b"ok"
+        assert download.call_count == 3
+        assert len(clock.sleeps) == 2
+        assert 2.0 <= clock.sleeps[0] <= 4.0
+        assert 4.0 <= clock.sleeps[1] <= 6.0
