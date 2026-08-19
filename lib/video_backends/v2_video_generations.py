@@ -30,7 +30,6 @@ from lib.retry import (
     DOWNLOAD_BACKOFF_SECONDS,
     DOWNLOAD_MAX_ATTEMPTS,
     retry_async,
-    with_retry_async,
 )
 from lib.video_backends.base import (
     ProviderJobIdPersistenceMixin,
@@ -271,7 +270,6 @@ class V2VideoGenerationsBackend(ProviderJobIdPersistenceMixin):
             return await self._poll_and_build(client, job_id, request, is_resume=True)
 
     async def _create_task(self, client: httpx.AsyncClient, body: dict) -> str:
-        # 【形状 a】显式调用 retry_async，时钟由实例透传
         return await retry_async(
             lambda: self._create_task_once(client, body),
             max_attempts=DEFAULT_MAX_ATTEMPTS,
@@ -334,14 +332,7 @@ class V2VideoGenerationsBackend(ProviderJobIdPersistenceMixin):
         video_url = first_str_by_paths(final, _VIDEO_URL_PATHS)
         if not video_url:
             raise RuntimeError(f"V2 任务完成但未能从已知路径提取视频 URL: {final}")
-        # 【形状 b】装饰器保留，时钟作为调用时关键字参数由包装层截获。代价：PEP 612 不允许在
-        # ``*args: P.args`` 之后声明关键字参数，包装层的 ``clock`` 在类型系统里不可表达，
-        # 每个调用点都得压掉 reportCallIssue。
-        await self._download_with_retry(
-            video_url,
-            request.output_path,
-            clock=self._clock,  # pyright: ignore[reportCallIssue]
-        )
+        await self._download_with_retry(video_url, request.output_path)
 
         return VideoGenerationResult(
             video_path=request.output_path,
@@ -353,15 +344,15 @@ class V2VideoGenerationsBackend(ProviderJobIdPersistenceMixin):
             task_id=generation_id,
         )
 
-    @staticmethod
-    @with_retry_async(
-        max_attempts=DOWNLOAD_MAX_ATTEMPTS,
-        backoff_seconds=DOWNLOAD_BACKOFF_SECONDS,
-        retry_if=should_retry_poll,
-    )
-    async def _download_with_retry(video_url: str, output_path: Path, *, clock: Clock = SYSTEM_CLOCK) -> None:
+    async def _download_with_retry(self, video_url: str, output_path: Path) -> None:
         """对齐其它后端的下载重试策略（5 次、5/10/20/40 秒），与生成阶段独立。"""
-        await download_video(video_url, output_path, clock=clock)
+        await retry_async(
+            lambda: download_video(video_url, output_path, clock=self._clock),
+            max_attempts=DOWNLOAD_MAX_ATTEMPTS,
+            backoff_seconds=DOWNLOAD_BACKOFF_SECONDS,
+            retry_if=should_retry_poll,
+            clock=self._clock,
+        )
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"}

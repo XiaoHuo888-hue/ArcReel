@@ -28,6 +28,7 @@ from lib.video_backends.base import (
     should_retry_submit,
     submit_post,
 )
+from tests.fakes import FakeClock
 
 pytestmark = pytest.mark.unit
 
@@ -103,14 +104,14 @@ class TestPollWithRetry:
         """poll_fn 首次返回即完成。"""
         poll_fn = AsyncMock(return_value="done_result")
 
-        with patch("lib.video_backends.base.asyncio.sleep", new_callable=AsyncMock):
-            result = await poll_with_retry(
-                poll_fn=poll_fn,
-                is_done=lambda r: r == "done_result",
-                is_failed=lambda r: None,
-                poll_interval=1,
-                max_wait=10,
-            )
+        result = await poll_with_retry(
+            clock=FakeClock(),
+            poll_fn=poll_fn,
+            is_done=lambda r: r == "done_result",
+            is_failed=lambda r: None,
+            poll_interval=1,
+            max_wait=10,
+        )
 
         assert result == "done_result"
         assert poll_fn.await_count == 1
@@ -119,14 +120,14 @@ class TestPollWithRetry:
         """多次轮询后完成。"""
         poll_fn = AsyncMock(side_effect=["pending", "pending", "done"])
 
-        with patch("lib.video_backends.base.asyncio.sleep", new_callable=AsyncMock):
-            result = await poll_with_retry(
-                poll_fn=poll_fn,
-                is_done=lambda r: r == "done",
-                is_failed=lambda r: None,
-                poll_interval=1,
-                max_wait=60,
-            )
+        result = await poll_with_retry(
+            clock=FakeClock(),
+            poll_fn=poll_fn,
+            is_done=lambda r: r == "done",
+            is_failed=lambda r: None,
+            poll_interval=1,
+            max_wait=60,
+        )
 
         assert result == "done"
         assert poll_fn.await_count == 3
@@ -135,14 +136,14 @@ class TestPollWithRetry:
         """轮询瞬态错误后重试成功。"""
         poll_fn = AsyncMock(side_effect=[ConnectionError("reset"), "done"])
 
-        with patch("lib.video_backends.base.asyncio.sleep", new_callable=AsyncMock):
-            result = await poll_with_retry(
-                poll_fn=poll_fn,
-                is_done=lambda r: r == "done",
-                is_failed=lambda r: None,
-                poll_interval=1,
-                max_wait=60,
-            )
+        result = await poll_with_retry(
+            clock=FakeClock(),
+            poll_fn=poll_fn,
+            is_done=lambda r: r == "done",
+            is_failed=lambda r: None,
+            poll_interval=1,
+            max_wait=60,
+        )
 
         assert result == "done"
         assert poll_fn.await_count == 2
@@ -152,14 +153,14 @@ class TestPollWithRetry:
         poll_fn = AsyncMock(side_effect=ValueError("invalid"))
 
         with pytest.raises(ValueError, match="invalid"):
-            with patch("lib.video_backends.base.asyncio.sleep", new_callable=AsyncMock):
-                await poll_with_retry(
-                    poll_fn=poll_fn,
-                    is_done=lambda r: True,
-                    is_failed=lambda r: None,
-                    poll_interval=1,
-                    max_wait=60,
-                )
+            await poll_with_retry(
+                clock=FakeClock(),
+                poll_fn=poll_fn,
+                is_done=lambda r: True,
+                is_failed=lambda r: None,
+                poll_interval=1,
+                max_wait=60,
+            )
 
         assert poll_fn.await_count == 1
 
@@ -167,50 +168,48 @@ class TestPollWithRetry:
         """超时抛出 TimeoutError。"""
         poll_fn = AsyncMock(return_value="pending")
 
-        # 用 monotonic mock 模拟时间流逝
-        times = iter([0, 0, 100, 100])  # 第二轮超时
-
-        with (
-            patch("lib.video_backends.base.asyncio.sleep", new_callable=AsyncMock),
-            patch("lib.video_backends.base.time.monotonic", side_effect=times),
-        ):
-            with pytest.raises(TimeoutError, match="超时"):
-                await poll_with_retry(
-                    poll_fn=poll_fn,
-                    is_done=lambda r: False,
-                    is_failed=lambda r: None,
-                    poll_interval=1,
-                    max_wait=10,
-                )
+        clock = FakeClock()
+        with pytest.raises(TimeoutError, match="超时"):
+            await poll_with_retry(
+                poll_fn=poll_fn,
+                is_done=lambda r: False,
+                is_failed=lambda r: None,
+                poll_interval=1,
+                max_wait=10,
+                clock=clock,
+            )
+        # 虚拟时间按 poll_interval 推进，恰在 max_wait 处超时：10 次 sleep、11 次轮询
+        assert clock.now == 10
+        assert poll_fn.await_count == 11
 
     async def test_failed_status_raises(self):
         """is_failed 返回错误信息时抛出 RuntimeError。"""
         poll_fn = AsyncMock(return_value="failed_result")
 
         with pytest.raises(RuntimeError, match="任务失败"):
-            with patch("lib.video_backends.base.asyncio.sleep", new_callable=AsyncMock):
-                await poll_with_retry(
-                    poll_fn=poll_fn,
-                    is_done=lambda r: False,
-                    is_failed=lambda r: "任务失败" if r == "failed_result" else None,
-                    poll_interval=1,
-                    max_wait=60,
-                )
+            await poll_with_retry(
+                clock=FakeClock(),
+                poll_fn=poll_fn,
+                is_done=lambda r: False,
+                is_failed=lambda r: "任务失败" if r == "failed_result" else None,
+                poll_interval=1,
+                max_wait=60,
+            )
 
     async def test_on_progress_called(self):
         """on_progress 回调被调用。"""
         poll_fn = AsyncMock(side_effect=["pending", "done"])
         progress_calls = []
 
-        with patch("lib.video_backends.base.asyncio.sleep", new_callable=AsyncMock):
-            await poll_with_retry(
-                poll_fn=poll_fn,
-                is_done=lambda r: r == "done",
-                is_failed=lambda r: None,
-                poll_interval=1,
-                max_wait=60,
-                on_progress=lambda r, elapsed: progress_calls.append(r),
-            )
+        await poll_with_retry(
+            clock=FakeClock(),
+            poll_fn=poll_fn,
+            is_done=lambda r: r == "done",
+            is_failed=lambda r: None,
+            poll_interval=1,
+            max_wait=60,
+            on_progress=lambda r, elapsed: progress_calls.append(r),
+        )
 
         assert progress_calls == ["pending"]
 
@@ -219,15 +218,15 @@ class TestPollWithRetry:
         poll_fn = AsyncMock(side_effect=ConnectionError("would normally retry"))
 
         with pytest.raises(ConnectionError):
-            with patch("lib.video_backends.base.asyncio.sleep", new_callable=AsyncMock):
-                await poll_with_retry(
-                    poll_fn=poll_fn,
-                    is_done=lambda r: True,
-                    is_failed=lambda r: None,
-                    poll_interval=1,
-                    max_wait=60,
-                    retry_if=lambda e: False,
-                )
+            await poll_with_retry(
+                clock=FakeClock(),
+                poll_fn=poll_fn,
+                is_done=lambda r: True,
+                is_failed=lambda r: None,
+                poll_interval=1,
+                max_wait=60,
+                retry_if=lambda e: False,
+            )
 
         assert poll_fn.await_count == 1
 
@@ -235,15 +234,15 @@ class TestPollWithRetry:
         """retry_if 返回 True 时重试，即便异常类型默认不可重试。"""
         poll_fn = AsyncMock(side_effect=[ValueError("transient"), "done"])
 
-        with patch("lib.video_backends.base.asyncio.sleep", new_callable=AsyncMock):
-            result = await poll_with_retry(
-                poll_fn=poll_fn,
-                is_done=lambda r: r == "done",
-                is_failed=lambda r: None,
-                poll_interval=1,
-                max_wait=60,
-                retry_if=lambda e: isinstance(e, ValueError),
-            )
+        result = await poll_with_retry(
+            clock=FakeClock(),
+            poll_fn=poll_fn,
+            is_done=lambda r: r == "done",
+            is_failed=lambda r: None,
+            poll_interval=1,
+            max_wait=60,
+            retry_if=lambda e: isinstance(e, ValueError),
+        )
 
         assert result == "done"
         assert poll_fn.await_count == 2
@@ -574,10 +573,9 @@ class TestPersistJobIdRetry:
 
         with (
             patch("lib.generation_queue.get_generation_queue", return_value=fake_queue),
-            patch("lib.retry.asyncio.sleep", new_callable=AsyncMock),
             caplog.at_level(logging.INFO, logger="lib.video_backends.base"),
         ):
-            await persist_provider_job_id("task-1", "job-1", provider="openai")
+            await persist_provider_job_id("task-1", "job-1", provider="openai", clock=FakeClock())
 
         assert attempts == 3
         assert any("provider_job_id 已持久化" in r.message for r in caplog.records)
@@ -598,11 +596,10 @@ class TestPersistJobIdRetry:
 
         with (
             patch("lib.generation_queue.get_generation_queue", return_value=fake_queue),
-            patch("lib.retry.asyncio.sleep", new_callable=AsyncMock),
             caplog.at_level(logging.ERROR, logger="lib.video_backends.base"),
         ):
             with pytest.raises(OperationalError):
-                await persist_provider_job_id("task-X", "job-X", provider="ark")
+                await persist_provider_job_id("task-X", "job-X", provider="ark", clock=FakeClock())
 
         terminal = [r for r in caplog.records if r.levelno == logging.ERROR]
         assert terminal, "expected logger.error call"
@@ -630,10 +627,9 @@ class TestPersistJobIdRetry:
 
         with (
             patch("lib.generation_queue.get_generation_queue", return_value=fake_queue),
-            patch("lib.retry.asyncio.sleep", new_callable=AsyncMock),
         ):
             with pytest.raises(ValueError, match="not retryable"):
-                await persist_provider_job_id("task-V", "job-V", provider="newapi")
+                await persist_provider_job_id("task-V", "job-V", provider="newapi", clock=FakeClock())
 
         assert attempts == 1
 
@@ -661,10 +657,9 @@ class TestPersistJobIdRetry:
 
         with (
             patch("lib.generation_queue.get_generation_queue", return_value=fake_queue),
-            patch("lib.retry.asyncio.sleep", new_callable=AsyncMock),
         ):
             with pytest.raises(ValueError, match="timed out"):
-                await persist_provider_job_id("task-T", "job-T", provider="gemini")
+                await persist_provider_job_id("task-T", "job-T", provider="gemini", clock=FakeClock())
 
         assert attempts == 1, "expects no string-fallback retry for ValueError"
 
@@ -769,10 +764,9 @@ class TestPersistApiCallIdRetry:
 
         with (
             patch("lib.generation_queue.get_generation_queue", return_value=fake_queue),
-            patch("lib.retry.asyncio.sleep", new_callable=AsyncMock),
             caplog.at_level(logging.INFO, logger="lib.video_backends.base"),
         ):
-            await persist_api_call_id("task-1", 42)
+            await persist_api_call_id("task-1", 42, clock=FakeClock())
 
         assert attempts == 3
         assert any("api_call_id 已持久化" in r.message for r in caplog.records)
@@ -791,11 +785,10 @@ class TestPersistApiCallIdRetry:
 
         with (
             patch("lib.generation_queue.get_generation_queue", return_value=fake_queue),
-            patch("lib.retry.asyncio.sleep", new_callable=AsyncMock),
             caplog.at_level(logging.ERROR, logger="lib.video_backends.base"),
         ):
             with pytest.raises(OperationalError):
-                await persist_api_call_id("task-X", 99)
+                await persist_api_call_id("task-X", 99, clock=FakeClock())
 
         terminal = [r for r in caplog.records if r.levelno == logging.ERROR]
         assert terminal, "expected logger.error call"
@@ -820,9 +813,8 @@ class TestPersistApiCallIdRetry:
 
         with (
             patch("lib.generation_queue.get_generation_queue", return_value=fake_queue),
-            patch("lib.retry.asyncio.sleep", new_callable=AsyncMock),
         ):
             with pytest.raises(ValueError, match="not retryable"):
-                await persist_api_call_id("task-V", 7)
+                await persist_api_call_id("task-V", 7, clock=FakeClock())
 
         assert attempts == 1

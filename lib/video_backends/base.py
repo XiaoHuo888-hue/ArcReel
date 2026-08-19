@@ -15,7 +15,7 @@ from sqlalchemy.exc import InterfaceError, OperationalError
 
 from lib.clock import SYSTEM_CLOCK, Clock
 from lib.data_uri import file_to_data_uri
-from lib.retry import BASE_RETRYABLE_ERRORS, _should_retry, retry_async, with_retry_async
+from lib.retry import BASE_RETRYABLE_ERRORS, _should_retry, retry_async
 
 # `_should_retry` 默认会做字符串模式兜底（"timeout"/"503" 等），
 # 而 persist 重试要严格"DB 瞬态错误"语义——业务异常（如
@@ -36,12 +36,7 @@ _PERSIST_RETRYABLE_ERRORS: tuple[type[Exception], ...] = (
 _PERSIST_BACKOFF_SECONDS: tuple[int, ...] = (1, 2, 4)
 
 
-@with_retry_async(
-    max_attempts=3,
-    backoff_seconds=_PERSIST_BACKOFF_SECONDS,
-    retry_if=lambda e: isinstance(e, _PERSIST_RETRYABLE_ERRORS),
-)
-async def _persist_with_retry(task_id: str, job_id: str, endpoint: str | None, base_url: str | None) -> None:
+async def _persist_once(task_id: str, job_id: str, endpoint: str | None, base_url: str | None) -> None:
     from lib.generation_queue import get_generation_queue
 
     await get_generation_queue().persist_provider_job_id(task_id, job_id, endpoint=endpoint, base_url=base_url)
@@ -54,6 +49,7 @@ async def persist_provider_job_id(
     provider: str,
     endpoint: str | None = None,
     base_url: str | None = None,
+    clock: Clock = SYSTEM_CLOCK,
 ) -> None:
     """Submit 之后立即调：把 job_id 持久化到 DB 让重启可接续。
 
@@ -63,7 +59,13 @@ async def persist_provider_job_id(
     重试用尽抛异常，由 worker finally 兜底 mark_failed（fail-fast）。
     """
     try:
-        await _persist_with_retry(task_id, job_id, endpoint, base_url)
+        await retry_async(
+            lambda: _persist_once(task_id, job_id, endpoint, base_url),
+            max_attempts=3,
+            backoff_seconds=_PERSIST_BACKOFF_SECONDS,
+            retry_if=lambda e: isinstance(e, _PERSIST_RETRYABLE_ERRORS),
+            clock=clock,
+        )
         logger.info("provider_job_id 已持久化 task_id=%s provider=%s job_id=%s", task_id, provider, job_id)
     except Exception as exc:
         logger.error(
@@ -118,18 +120,13 @@ class ProviderJobIdPersistenceMixin:
             request.on_provider_resubmit_unsafe()
 
 
-@with_retry_async(
-    max_attempts=3,
-    backoff_seconds=_PERSIST_BACKOFF_SECONDS,
-    retry_if=lambda e: isinstance(e, _PERSIST_RETRYABLE_ERRORS),
-)
-async def _persist_api_call_id_with_retry(task_id: str, call_id: int) -> None:
+async def _persist_api_call_id_once(task_id: str, call_id: int) -> None:
     from lib.generation_queue import get_generation_queue
 
     await get_generation_queue().persist_api_call_id(task_id, call_id)
 
 
-async def persist_api_call_id(task_id: str, call_id: int) -> None:
+async def persist_api_call_id(task_id: str, call_id: int, *, clock: Clock = SYSTEM_CLOCK) -> None:
     """Start_call 拿到 call_id 后立即调：把 ApiCall.id 写入 task.payload。
 
     Resume 路径据此精准翻 pending ApiCall 行而不是按 segment_id+LIMIT 1 模糊匹配。
@@ -141,7 +138,13 @@ async def persist_api_call_id(task_id: str, call_id: int) -> None:
     在原地翻 failed 而不是延后到永远不会发生的 resume）。
     """
     try:
-        await _persist_api_call_id_with_retry(task_id, call_id)
+        await retry_async(
+            lambda: _persist_api_call_id_once(task_id, call_id),
+            max_attempts=3,
+            backoff_seconds=_PERSIST_BACKOFF_SECONDS,
+            retry_if=lambda e: isinstance(e, _PERSIST_RETRYABLE_ERRORS),
+            clock=clock,
+        )
         logger.info("api_call_id 已持久化 task_id=%s call_id=%d", task_id, call_id)
     except Exception as exc:
         logger.error(
