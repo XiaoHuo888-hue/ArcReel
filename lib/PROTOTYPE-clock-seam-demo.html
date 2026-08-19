@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>原型：时钟注入 seam —— 等待逻辑在「假表」下怎么走</title>
+<style>
+  :root { --accent: #b4532a; --ink: #1d1d1b; --muted: #6b6b66; --line: #e3e0d8; --bg: #faf8f3; --panel: #ffffff; --ok: #2d7a46; --bad: #a82a2a; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.55 -apple-system, "PingFang SC", "Helvetica Neue", "Noto Sans CJK SC", sans-serif; color: var(--ink); background: var(--bg); }
+  main { max-width: 1080px; margin: 0 auto; padding: 40px 24px 80px; }
+  h1 { font-size: 26px; margin: 0 0 6px; letter-spacing: .2px; }
+  h2 { font-size: 15px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 36px 0 12px; }
+  .tag { display: inline-block; font-size: 12px; padding: 2px 8px; border: 1px solid var(--accent); color: var(--accent); border-radius: 999px; margin-bottom: 14px; }
+  .intro { color: var(--ink); max-width: 820px; }
+  .intro p { margin: 6px 0; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; }
+  .field { display: flex; justify-content: space-between; gap: 16px; padding: 6px 0; border-bottom: 1px dashed var(--line); }
+  .field:last-child { border-bottom: 0; }
+  .field .k { color: var(--muted); }
+  .field .v { font-variant-numeric: tabular-nums; text-align: right; }
+  .field.changed .v { color: var(--accent); font-weight: 600; }
+  .big { font-size: 22px; font-weight: 600; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); }
+  button { font: inherit; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line); background: #fff; color: var(--ink); cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: .4; cursor: default; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.done { border-color: var(--ok); color: var(--ok); }
+  .btns { display: flex; flex-wrap: wrap; gap: 8px; }
+  .group { margin-bottom: 12px; }
+  .group .label { font-size: 13px; color: var(--muted); margin-bottom: 6px; }
+  .cfg label { display: inline-flex; align-items: center; gap: 6px; margin: 0 18px 8px 0; }
+  .cfg input[type=number] { width: 72px; font: inherit; padding: 3px 6px; border: 1px solid var(--line); border-radius: 6px; }
+  .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+  .tabs button.active { background: var(--ink); color: #fff; border-color: var(--ink); }
+  .scenario p { margin: 4px 0 12px; }
+  .steps { display: flex; flex-direction: column; gap: 6px; }
+  .steps button { text-align: left; }
+  .steps button::before { content: attr(data-n) ". "; opacity: .7; }
+  .log { font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; background: #f4f1ea; border-radius: 8px; padding: 12px 14px; max-height: 300px; overflow: auto; white-space: pre-wrap; }
+  .note { font-size: 13px; color: var(--muted); }
+  .callout { border-left: 3px solid var(--accent); padding: 6px 12px; background: #fff7f2; border-radius: 0 8px 8px 0; margin: 10px 0; }
+</style>
+</head>
+<body>
+<main>
+  <span class="tag">PROTOTYPE · 原型演示，不是产品</span>
+  <h1>时钟注入 seam：等待逻辑在「假表」下怎么走</h1>
+  <div class="intro">
+    <p><strong>问题：</strong>给「提交 → 轮询 → 下载」这条视频生成流水线注入一只可替换的时钟（<code>clock</code> 参数），所有等待（轮询间隔、失败后的退避）都改成问这只表——这样测试传一只「假表」，等待就只在虚拟时间里推进、不真耗时，还能精确断言等了几次、每次多久。这个模型感觉对吗？特别是：把时钟挂在「装饰器」上（形状 b）和挂在「显式调用」上（形状 a），在嵌套重试时表现是否一样？</p>
+    <p class="note">对应代码：<code>lib/clock.py</code>（时钟协议）、<code>lib/retry.py::retry_async</code>（退避重试）、<code>lib/video_backends/base.py::poll_with_retry</code>（轮询）、<code>lib/video_backends/v2_video_generations.py</code>（接入样板）、<code>tests/fakes.py::FakeClock</code>（假表）。下方 JS 是这几段逻辑的等价镜像。</p>
+  </div>
+
+  <h2>设定</h2>
+  <div class="panel cfg">
+    <label>seam 形状
+      <select id="cfg-shape">
+        <option value="a">(a) 显式调用 retry_async(fn, clock=…)</option>
+        <option value="b">(b) 装饰器，clock 由包装层截获</option>
+      </select>
+    </label>
+    <label>测试注入的时钟
+      <select id="cfg-clock">
+        <option value="fake">假表 FakeClock</option>
+        <option value="system">不注入（系统时钟）</option>
+      </select>
+    </label>
+    <label>轮询间隔（秒）<input id="cfg-interval" type="number" value="5" min="0" step="1" /></label>
+    <label>最长等待（秒）<input id="cfg-maxwait" type="number" value="600" min="0" step="10" /></label>
+    <label><input id="cfg-maxwait-broken" type="checkbox" /> 让「最长等待」失灵（永不超时）</label>
+    <label><input id="cfg-jitter0" type="checkbox" /> 退避抖动确定化（jitter_seconds = 0）</label>
+    <div class="note">改设定会重置当前流程。</div>
+  </div>
+
+  <div class="grid" style="margin-top:18px">
+    <div class="panel">
+      <h2 style="margin-top:0">当前状态</h2>
+      <div id="state"></div>
+    </div>
+    <div class="panel">
+      <h2 style="margin-top:0">自由操作 —— 扮演供应商，决定下一次回复</h2>
+      <div id="actions"></div>
+      <div class="btns" style="margin-top:14px">
+        <button id="reset">重置流程</button>
+      </div>
+    </div>
+  </div>
+
+  <h2>引导场景</h2>
+  <div class="panel">
+    <div class="tabs" id="tabs"></div>
+    <div class="scenario" id="scenario"></div>
+  </div>
+
+  <h2>事件记录</h2>
+  <div class="log" id="log"></div>
+</main>
+
+<script>
+/* ======================================================================
+ * 纯逻辑模块 —— 镜像 lib/clock.py / lib/retry.py / poll_with_retry / v2 backend
+ * 不碰 DOM。页面只调它。
+ * ==================================================================== */
+const Logic = (() => {
+  // ---- lib/clock.py ----
+  // FakeClock：sleep 不真等，只把表拨快；max_sleeps 兜底把死循环变失败
+  class FakeClock {
+    constructor(maxSleeps = 10000) { this.now = 0; this.sleeps = []; this.maxSleeps = maxSleeps; this.kind = "fake"; }
+    monotonic() { return this.now; }
+    sleep(s) {
+      this.sleeps.push(s); this.now += s;
+      if (this.sleeps.length > this.maxSleeps) throw new Error(`FakeClock: sleep 超过 ${this.maxSleeps} 次，等待逻辑疑似死循环`);
+    }
+  }
+  // SystemClock：生产时钟。演示里不会真睡，但把每次 sleep 记成「真实耗时」——
+  // 这就是测试没注入假表时，会在墙钟上真等掉的秒数。
+  class SystemClock {
+    constructor() { this.now = 0; this.sleeps = []; this.kind = "system"; }
+    monotonic() { return this.now; }
+    sleep(s) { this.sleeps.push(s); this.now += s; }
+  }
+
+  // ---- lib/retry.py ----
+  const DEFAULT_BACKOFF = [2, 4, 8];          // 提交阶段：3 次
+  const DOWNLOAD_BACKOFF = [5, 10, 20, 40];   // backend 下载阶段：5 次
+  const INNER_DOWNLOAD_BACKOFF = [2, 4, 8];   // download_video 自带：3 次（生产里确实嵌套着）
+  function computeWait(attempt, backoff, jitterSeconds) {
+    const idx = Math.min(attempt, backoff.length - 1);
+    return backoff[idx] + Math.random() * jitterSeconds;
+  }
+
+  // ---- 初始状态 ----
+  function initial(cfg) {
+    const fake = new FakeClock();
+    const system = new SystemClock();
+    return {
+      cfg,
+      fake, system,
+      backendClock: cfg.clock === "fake" ? fake : system,   // 测试注入给 backend 的那只表
+      phase: "idle",            // idle → submitting → polling → downloading → done | failed
+      jobId: null,
+      submitAttempt: 0,         // 已失败的提交次数（0 起）
+      pollCount: 0,             // 已发出的轮询次数
+      pollStartedAt: null,
+      dlOuterAttempt: 0,        // backend _download_with_retry 层（5 次）
+      dlInnerAttempt: 0,        // download_video 自带层（3 次）
+      dlTotalRequests: 0,
+      outcome: null,            // {ok: bool, text}
+      lastChange: "尚未开始。点「开始生成」提交任务。",
+      log: [],
+    };
+  }
+
+  // 嵌套重试里「内层」拿到的表：形状 a 显式透传 → 同一只；形状 b 包装层截获 clock 不透传 → 内层退回系统时钟
+  function innerClock(s) { return s.cfg.shape === "a" ? s.backendClock : s.system; }
+
+  function sleepOn(s, clock, seconds, why) {
+    clock.sleep(seconds);
+    s.log.push(`  ⏳ ${why}：在${clock.kind === "fake" ? "假表" : "系统时钟"}上等 ${seconds.toFixed(1)} 秒`);
+  }
+
+  // ---- 可用动作（按阶段）----
+  function actions(s) {
+    switch (s.phase) {
+      case "idle": return [{ id: "start", label: "开始生成（提交任务）" }];
+      case "submitting": return [
+        { id: "submit_ok", label: "供应商回复：已受理，任务 id=gen-1" },
+        { id: "submit_connect_error", label: "连接被拒（请求确定没送达）" },
+        { id: "submit_503", label: "服务器 503（明确说创建失败）" },
+        { id: "submit_400", label: "服务器 400（参数错误）" },
+        { id: "submit_read_timeout", label: "读超时（不知道有没有送达）" },
+      ];
+      case "polling": return [
+        { id: "poll_running", label: "供应商回复：还在生成" },
+        { id: "poll_running_forever", label: "一直回「还在生成」直到超时 ⟳" },
+        { id: "poll_done", label: "供应商回复：已完成，给出视频地址" },
+        { id: "poll_failed", label: "供应商回复：生成失败" },
+        { id: "poll_401", label: "服务器 401（凭证失效）" },
+        { id: "poll_read_timeout", label: "轮询读超时" },
+      ];
+      case "downloading": return [
+        { id: "dl_ok", label: "视频下载成功" },
+        { id: "dl_503", label: "下载 503" },
+      ];
+      default: return [];
+    }
+  }
+
+  // ---- 归约：(state, action) → state（原地改，再返回）----
+  function dispatch(s, id) {
+    if (s.phase === "done" || s.phase === "failed") return s;
+    const jitter = s.cfg.jitter0 ? 0 : 2;
+    const maxWait = s.cfg.maxWaitBroken ? Infinity : s.cfg.maxWait;
+    const C = s.backendClock;
+    try {
+      switch (id) {
+        case "start":
+          s.phase = "submitting"; s.lastChange = "backend 发出提交请求（第 1 次）。"; s.log.push("▶ 提交任务（第 1 次尝试）"); break;
+
+        case "submit_ok":
+          s.jobId = "gen-1"; s.phase = "polling"; s.pollStartedAt = C.monotonic(); s.pollCount = 1;
+          s.lastChange = "拿到任务 id，立刻发出第 1 次轮询（先查询再等待）。";
+          s.log.push("✓ 提交成功 gen-1 → 轮询开始（第 1 次查询）"); break;
+
+        case "submit_connect_error":
+        case "submit_503": {
+          const why = id === "submit_connect_error" ? "连接被拒" : "503";
+          if (s.submitAttempt >= 2) { fail(s, `${why}：3 次提交都失败，重试耗尽`); break; }
+          const w = computeWait(s.submitAttempt, DEFAULT_BACKOFF, jitter);
+          s.log.push(`✗ 提交遇 ${why}（第 ${s.submitAttempt + 1} 次）→ 可重试`);
+          sleepOn(s, C, w, "提交退避");
+          s.submitAttempt += 1;
+          s.lastChange = `提交失败（${why}），退避 ${w.toFixed(1)} 秒后重试（第 ${s.submitAttempt + 1} 次）。`;
+          s.log.push(`▶ 提交任务（第 ${s.submitAttempt + 1} 次尝试）`); break;
+        }
+        case "submit_400": fail(s, "400 参数错误：确定性失败，不重试"); break;
+        case "submit_read_timeout": fail(s, "读超时 → AmbiguousSubmitError：请求可能已送达，不重试（避免重复建任务重复计费），提示用户手动重试"); break;
+
+        case "poll_running":
+        case "poll_read_timeout": {
+          s.log.push(id === "poll_running" ? `· 第 ${s.pollCount} 次查询：还在生成` : `· 第 ${s.pollCount} 次查询：读超时（可重试）`);
+          pollAgain(s, C, maxWait); break;
+        }
+        case "poll_running_forever": {
+          let guard = 0;
+          while (s.phase === "polling" && guard++ < 20000) {
+            s.log.push(`· 第 ${s.pollCount} 次查询：还在生成`);
+            pollAgain(s, C, maxWait);
+          }
+          if (s.phase === "polling") fail(s, "演示保护：20000 次仍未终止（真实代码里 FakeClock 会在 10000 次 sleep 时抛错）");
+          break;
+        }
+        case "poll_done":
+          s.log.push(`✓ 第 ${s.pollCount} 次查询：已完成，视频地址 https://cdn/v.mp4 → 开始下载`);
+          s.phase = "downloading"; s.dlTotalRequests = 1;
+          s.lastChange = "轮询到终态，发出第 1 次下载请求。"; break;
+        case "poll_failed": fail(s, "供应商回复生成失败 → RuntimeError"); break;
+        case "poll_401": fail(s, "401 凭证失效：确定性 4xx 一击失败，不重试到超时"); break;
+
+        case "dl_ok":
+          s.phase = "done"; s.outcome = { ok: true, text: `视频已落盘（共 ${s.dlTotalRequests} 次下载请求）` };
+          s.lastChange = "下载成功，流程结束。"; s.log.push("✓ 下载成功，流程结束"); break;
+        case "dl_503": {
+          s.log.push(`✗ 下载 503（内层第 ${s.dlInnerAttempt + 1} 次 / 外层第 ${s.dlOuterAttempt + 1} 轮）`);
+          if (s.dlInnerAttempt < 2) {
+            const w = computeWait(s.dlInnerAttempt, INNER_DOWNLOAD_BACKOFF, jitter);
+            sleepOn(s, innerClock(s), w, "download_video 自带退避");
+            s.dlInnerAttempt += 1; s.dlTotalRequests += 1;
+            s.lastChange = `download_video 自带重试：等 ${w.toFixed(1)} 秒再下（内层第 ${s.dlInnerAttempt + 1} 次）。`
+              + (innerClock(s).kind === "system" && s.cfg.clock === "fake" ? " ⚠ 这一笔等待落在了系统时钟上！" : "");
+          } else if (s.dlOuterAttempt < 4) {
+            const w = computeWait(s.dlOuterAttempt, DOWNLOAD_BACKOFF, jitter);
+            s.log.push("  内层 3 次耗尽 → 交给 backend 下载重试层");
+            sleepOn(s, C, w, "backend 下载退避");
+            s.dlOuterAttempt += 1; s.dlInnerAttempt = 0; s.dlTotalRequests += 1;
+            s.lastChange = `内层 3 次用尽，外层第 ${s.dlOuterAttempt + 1} 轮：等 ${w.toFixed(1)} 秒再来一整轮内层重试。`;
+          } else {
+            fail(s, `下载 5 轮 × 3 次共 ${s.dlTotalRequests} 次全部失败，重试耗尽`);
+          }
+          break;
+        }
+      }
+    } catch (e) {
+      fail(s, e.message);
+    }
+    return s;
+  }
+
+  function pollAgain(s, C, maxWait) {
+    const elapsed = C.monotonic() - s.pollStartedAt;
+    if (elapsed >= maxWait) { fail(s, `轮询超时：已等 ${elapsed.toFixed(0)} 秒 ≥ 最长等待 ${maxWait} 秒 → TimeoutError`); return; }
+    sleepOn(s, C, s.cfg.pollInterval, "轮询间隔");
+    s.pollCount += 1;
+    s.lastChange = `未到终态，等 ${s.cfg.pollInterval} 秒后发出第 ${s.pollCount} 次查询。已等 ${(C.monotonic() - s.pollStartedAt).toFixed(0)} / ${maxWait} 秒。`;
+  }
+  function fail(s, text) { s.phase = "failed"; s.outcome = { ok: false, text }; s.lastChange = "流程以失败结束：" + text; s.log.push("■ 失败：" + text); }
+
+  return { initial, dispatch, actions };
+})();
+
+/* ======================================================================
+ * 页面外壳 —— 只负责渲染与转发点击
+ * ==================================================================== */
+const $ = (id) => document.getElementById(id);
+let state, prevSnapshot = {};
+let scenarioIdx = 0, scenarioStep = 0;
+
+function readCfg() {
+  return {
+    shape: $("cfg-shape").value,
+    clock: $("cfg-clock").value,
+    pollInterval: Number($("cfg-interval").value),
+    maxWait: Number($("cfg-maxwait").value),
+    maxWaitBroken: $("cfg-maxwait-broken").checked,
+    jitter0: $("cfg-jitter0").checked,
+  };
+}
+function writeCfg(c) {
+  $("cfg-shape").value = c.shape; $("cfg-clock").value = c.clock;
+  $("cfg-interval").value = c.pollInterval; $("cfg-maxwait").value = c.maxWait;
+  $("cfg-maxwait-broken").checked = !!c.maxWaitBroken; $("cfg-jitter0").checked = !!c.jitter0;
+}
+function reset(cfg) { state = Logic.initial(cfg || readCfg()); prevSnapshot = {}; render(); }
+
+const PHASE = { idle: "未开始", submitting: "提交中", polling: "轮询中", downloading: "下载中", done: "完成", failed: "失败" };
+function fmtList(a) { if (!a.length) return "—"; const head = a.slice(0, 8).map(x => x.toFixed(1)).join(", "); return a.length > 8 ? `${head}, … 共 ${a.length} 次` : head; }
+
+function render() {
+  const s = state;
+  const snap = {
+    phase: PHASE[s.phase] + (s.jobId ? `（任务 ${s.jobId}）` : ""),
+    submit: `${s.submitAttempt + (s.phase === "submitting" ? 1 : (s.jobId ? 1 : 0))} 次${s.submitAttempt ? `（其中失败 ${s.submitAttempt} 次）` : ""}`,
+    poll: `${s.pollCount} 次`,
+    dl: s.dlTotalRequests ? `${s.dlTotalRequests} 次（外层第 ${s.dlOuterAttempt + 1} 轮 / 内层第 ${s.dlInnerAttempt + 1} 次）` : "—",
+    fakeNow: `${s.fake.now.toFixed(1)} 秒`,
+    fakeSleeps: fmtList(s.fake.sleeps),
+    sysNow: `${s.system.now.toFixed(1)} 秒`,
+    sysSleeps: fmtList(s.system.sleeps),
+    outcome: s.outcome ? s.outcome.text : "进行中",
+  };
+  const rows = [
+    ["阶段", "phase"], ["提交请求", "submit"], ["轮询请求", "poll"], ["下载请求", "dl"],
+    ["假表 · 虚拟时间（测试里零耗时）", "fakeNow"], ["假表 · 每次等待", "fakeSleeps"],
+    ["系统时钟 · 真实耗时（测试会真等这么久）", "sysNow"], ["系统时钟 · 每次等待", "sysSleeps"],
+    ["结果", "outcome"],
+  ];
+  $("state").innerHTML = rows.map(([k, key]) => {
+    const changed = prevSnapshot[key] !== undefined && prevSnapshot[key] !== snap[key];
+    const cls = key === "outcome" && s.outcome ? (s.outcome.ok ? "ok" : "bad") : "";
+    const big = key === "sysNow" && s.system.now > 0 && s.cfg.clock === "fake" ? "bad big" : (key === "fakeNow" ? "big" : "");
+    return `<div class="field ${changed ? "changed" : ""}"><span class="k">${k}</span><span class="v ${cls} ${big}">${snap[key]}</span></div>`;
+  }).join("") + `<div class="callout">${s.lastChange}</div>`;
+  prevSnapshot = snap;
+
+  const acts = Logic.actions(s);
+  $("actions").innerHTML = acts.length
+    ? `<div class="btns">${acts.map(a => `<button data-act="${a.id}" class="${a.id === "start" ? "primary" : ""}">${a.label}</button>`).join("")}</div>`
+    : `<div class="note">流程已结束，点「重置流程」再来一遍。</div>`;
+  $("actions").querySelectorAll("button").forEach(b => b.onclick = () => { Logic.dispatch(state, b.dataset.act); render(); });
+
+  $("log").textContent = s.log.length ? s.log.join("\n") : "（空）";
+  $("log").scrollTop = $("log").scrollHeight;
+  renderScenario();
+}
+
+/* ---- 引导场景 ---- */
+const SCENARIOS = [
+  {
+    title: "① 顺利路径",
+    cfg: { shape: "a", clock: "fake", pollInterval: 5, maxWait: 600 },
+    desc: "提交成功，轮询两次「还在生成」后完成，下载成功。看：假表上恰好等了两次、每次 5 秒，系统时钟一秒都没动——这就是测试里「不真等」的来源。旧写法要把轮询间隔 patch 成 0 才能跑得快；现在用生产值 5 秒也零耗时。",
+    steps: ["start", "submit_ok", "poll_running", "poll_running", "poll_done", "dl_ok"],
+  },
+  {
+    title: "② 终态永不来 → 超时",
+    cfg: { shape: "a", clock: "fake", pollInterval: 5, maxWait: 600 },
+    desc: "供应商一直回「还在生成」。虚拟时间按 5 秒一步推进，恰在 600 秒处抛超时——120 次等待、121 次查询，测试能精确断言。没有假表时这条用例要真等 10 分钟。",
+    steps: ["start", "submit_ok", "poll_running_forever"],
+  },
+  {
+    title: "③ 最长等待失灵 → 假表兜底",
+    cfg: { shape: "a", clock: "fake", pollInterval: 5, maxWait: 600, maxWaitBroken: true },
+    desc: "假设有人把超时判断写坏了（永不超时），供应商又一直不给终态。旧写法里 sleep 被 mock 掉、时钟是真的，轮询会以零耗时空转到天荒地老——测试表现为挂起。假表在 10000 次 sleep 处主动抛错，把挂起变成一条可读的失败。",
+    steps: ["start", "submit_ok", "poll_running_forever"],
+  },
+  {
+    title: "④ 提交遇连接错误 → 退避重试",
+    cfg: { shape: "a", clock: "fake", pollInterval: 5, maxWait: 600, jitter0: false },
+    desc: "连接被拒两次（请求确定没送达，可重试），第三次成功。看假表上两笔退避：2 秒和 4 秒各加 0–2 秒抖动。测试可断言区间；要精确调度表就勾「抖动确定化」再跑一遍。",
+    steps: ["start", "submit_connect_error", "submit_connect_error", "submit_ok", "poll_done", "dl_ok"],
+  },
+  {
+    title: "⑤ 读超时 → 不重试",
+    cfg: { shape: "a", clock: "fake", pollInterval: 5, maxWait: 600 },
+    desc: "提交时读超时：请求可能已经到了供应商那边，再发一次会重复建任务、重复计费，所以一击失败、提示用户手动重试。看：一次退避都没有。",
+    steps: ["start", "submit_read_timeout"],
+  },
+  {
+    title: "⑥ 下载 503 —— 形状 (b) 的陷阱",
+    cfg: { shape: "b", clock: "fake", pollInterval: 5, maxWait: 600 },
+    desc: "下载连吃两次 503。形状 (b) 下，backend 的下载重试层（装饰器）把 clock 截获了却不往里传，里面 download_video 自带的那层重试拿到的是系统时钟——看「系统时钟 · 真实耗时」变红：这就是原型里那个真睡 8 秒的失败用例。切回形状 (a) 重跑本场景，所有等待回到假表上。顺带注意：生产里下载确实有两层重试叠着（内 3 × 外 5），旧测试把 download_video 整个 mock 掉看不见。",
+    steps: ["start", "submit_ok", "poll_done", "dl_503", "dl_503", "dl_ok"],
+  },
+  {
+    title: "⑦ 不注入假表 → 一切都真等",
+    cfg: { shape: "a", clock: "system", pollInterval: 5, maxWait: 600 },
+    desc: "对照组：测试什么都不传，backend 用默认的系统时钟。同样的顺利路径，两次轮询间隔 10 秒全部落在真实耗时上。seam 的默认值就是生产行为——不传就是今天的样子。",
+    steps: ["start", "submit_ok", "poll_running", "poll_running", "poll_done", "dl_ok"],
+  },
+];
+const STEP_LABEL = (id) => {
+  for (const ph of ["idle", "submitting", "polling", "downloading"]) {
+    const a = Logic.actions({ phase: ph }).find(x => x.id === id); if (a) return a.label;
+  }
+  return id;
+};
+function startScenario(i) {
+  scenarioIdx = i; scenarioStep = 0;
+  const sc = SCENARIOS[i];
+  const cfg = Object.assign({ maxWaitBroken: false, jitter0: false }, sc.cfg);
+  writeCfg(cfg); reset(cfg);
+}
+function renderScenario() {
+  $("tabs").innerHTML = SCENARIOS.map((sc, i) => `<button class="${i === scenarioIdx ? "active" : ""}" data-i="${i}">${sc.title}</button>`).join("");
+  $("tabs").querySelectorAll("button").forEach(b => b.onclick = () => startScenario(Number(b.dataset.i)));
+  const sc = SCENARIOS[scenarioIdx];
+  $("scenario").innerHTML = `<p>${sc.desc}</p><div class="steps">${sc.steps.map((id, n) =>
+    `<button data-n="${n + 1}" data-step="${n}" class="${n < scenarioStep ? "done" : (n === scenarioStep ? "primary" : "")}" ${n === scenarioStep && state.phase !== "done" && state.phase !== "failed" ? "" : "disabled"}>${STEP_LABEL(id)}</button>`
+  ).join("")}</div><div class="note" style="margin-top:10px">点第一步前会自动重置到本场景的设定；步骤按顺序解锁。</div>`;
+  $("scenario").querySelectorAll("button[data-step]").forEach(b => b.onclick = () => {
+    const n = Number(b.dataset.step);
+    if (n === 0) { const cfg = Object.assign({ maxWaitBroken: false, jitter0: false }, sc.cfg, { jitter0: $("cfg-jitter0").checked }); writeCfg(cfg); reset(cfg); }
+    Logic.dispatch(state, sc.steps[n]); scenarioStep = n + 1; render();
+  });
+}
+
+/* ---- 接线 ---- */
+["cfg-shape", "cfg-clock", "cfg-interval", "cfg-maxwait", "cfg-maxwait-broken", "cfg-jitter0"].forEach(id => $(id).addEventListener("change", () => { scenarioStep = 0; reset(); }));
+$("reset").onclick = () => { scenarioStep = 0; reset(); };
+startScenario(0);
+</script>
+</body>
+</html>
